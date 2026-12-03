@@ -25,14 +25,12 @@ public class SecurityConfig {
         this.apiKeyAuthFilter = apiKeyAuthFilter;
     }
 
-    /**
-     * CORS configuration for the Vite development server.
-     */
+
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(List.of("http://localhost:5173"));
-        configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE"));
         configuration.setAllowedHeaders(List.of("Content-Type", "X-API-Key"));
         configuration.setAllowCredentials(false);
         configuration.setMaxAge(3600L);
@@ -45,10 +43,10 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
-                // Disable CSRF because this is a stateless API, not a browser application
+                // Disable CSRF
                 .csrf(csrf -> csrf.disable())
-                // Ensure no server-side sessions are created
                 .cors(Customizer.withDefaults())
+                // Ensure no server-side sessions are created
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 // Enforce Role-Based Access Control
                 .authorizeHttpRequests(auth -> auth
@@ -58,7 +56,7 @@ public class SecurityConfig {
                         // Reject any other requests that aren't explicitly mapped above
                         .anyRequest().authenticated()
                 )
-                // Add our custom API Key filter before the default Spring authentication filter
+                // Add our filter before the default Spring authentication filter
                 .addFilterBefore(apiKeyAuthFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();

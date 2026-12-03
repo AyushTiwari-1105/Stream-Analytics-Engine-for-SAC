@@ -46,7 +46,6 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             }
         }
 
-        // Continue the request (Spring Security will block it later if authentication wasn't set)
         filterChain.doFilter(request, response);
     }
 

@@ -2,58 +2,79 @@ package com.college.stream_analytics.analytics.controller;
 
 import com.college.stream_analytics.analytics.dto.GenericEventDto;
 import com.college.stream_analytics.analytics.entity.RawEvent;
-import com.college.stream_analytics.analytics.repository.RawEventRepository;
-import com.college.stream_analytics.analytics.service.SchemaValidationService;
 import jakarta.validation.Valid;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.header.internals.RecordHeader;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.web.bind.annotation.*;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/v1/events")
 public class EventIngestionController {
 
-    private final SchemaValidationService validationService;
-    private final RawEventRepository eventRepository;
+    private static final String RAW_TOPIC = "raw-events";
 
-    // Inject the new repository
-    public EventIngestionController(SchemaValidationService validationService, RawEventRepository eventRepository) {
-        this.validationService = validationService;
-        this.eventRepository = eventRepository;
+    private final KafkaTemplate<String, String> kafkaTemplate;
+    private final JsonMapper jsonMapper;
+
+    public EventIngestionController(KafkaTemplate<String,String> kafkaTemplate,JsonMapper jsonMapper) {
+        this.jsonMapper=jsonMapper;
+        this.kafkaTemplate=kafkaTemplate;
     }
 
     @PostMapping
-    public ResponseEntity<?> ingestEvent(@Valid @RequestBody GenericEventDto eventDto) {
+    public ResponseEntity<?> ingestTelemetry( @RequestHeader("X-Event-Type") String eventType,
+            @RequestHeader(value= "X-Schema-Version", defaultValue = "1") Integer schemaVersion,
+            @RequestHeader(value = "X-Event-Id", required = false) String eventId,
+            @RequestBody String rawPayload) {
+
+        if (rawPayload == null || rawPayload.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Empty telemetry payload"));
+        }
+
+        String resolvedEventId = (eventId != null && !eventId.isBlank())
+                ? eventId
+                : UUID.randomUUID().toString();
+        long ingestedAtEpochMs = Instant.now().toEpochMilli();
+
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("eventId", resolvedEventId);
+        envelope.put("eventType", eventType);
+        envelope.put("schemaVersion", schemaVersion);
+        envelope.put("ingestedAtEpochMs", ingestedAtEpochMs);
+        envelope.put("rawPayload", rawPayload);
+
         try {
-            // 1. Validate Payload
-            List<String> validationErrors = validationService.validatePayload(
-                    eventDto.getEventType(),
-                    eventDto.getSchemaVersion(),
-                    eventDto.getPayload()
-            );
+            String envelopeJson = jsonMapper.writeValueAsString(envelope);
+            // Key by eventType so stateful Welford & Levenshtein baselines partition cleanly
+            ProducerRecord<String, String> record = new ProducerRecord<>(RAW_TOPIC, eventType, rawPayload);
+            record.headers().add(new RecordHeader("X-Schema-Version",
+                    String.valueOf(schemaVersion).getBytes(StandardCharsets.UTF_8)));
+            record.headers().add(new RecordHeader("X-Event-Id",
+                    resolvedEventId.getBytes(StandardCharsets.UTF_8)));
+            record.headers().add(new RecordHeader("X-Ingested-At",
+                    String.valueOf(ingestedAtEpochMs).getBytes(StandardCharsets.UTF_8)));
 
-            if (!validationErrors.isEmpty()) {
-                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                        .body(Map.of("error", "Payload validation failed", "details", validationErrors));
-            }
+            kafkaTemplate.send(record);
 
-            // 2. Convert DTO to Entity and Save to PostgreSQL
-            RawEvent rawEvent = new RawEvent();
-            rawEvent.setEventId(eventDto.getEventId());
-            rawEvent.setSourceId(eventDto.getSourceId());
-            rawEvent.setEventType(eventDto.getEventType());
-            rawEvent.setEventTimestamp(eventDto.getEventTimestamp());
-            rawEvent.setPayload(eventDto.getPayload());
-
-            eventRepository.save(rawEvent);
-
-            return ResponseEntity.status(HttpStatus.ACCEPTED).body("Event accepted and stored successfully");
-
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
+                    "status", "QUEUED",
+                    "eventId", resolvedEventId,
+                    "ingestedAtEpochMs", ingestedAtEpochMs
+            ));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", "Failed to publish telemetry to stream"));
         }
     }
 }
