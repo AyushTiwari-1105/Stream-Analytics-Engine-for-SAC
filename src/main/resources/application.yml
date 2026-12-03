@@ -5,7 +5,7 @@ spring:
     password: password
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: create
     show-sql: true
     properties:
       hibernate:
@@ -15,3 +15,30 @@ spring:
     security:
       admin-key: "admin-secret-key-999"
       publisher-key: "file-server-secret-key-123"
+
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: 1
+    consumer:
+      group-id: telemetry-sink-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    streams:
+      application-id: ms-esi-telemetry-engine
+      state-dir: /tmp/kafka-streams-ms-esi
+      properties:
+        default.key.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+        default.value.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+
+    ms-esi:
+      weights:
+        entropy: 0.30
+        levenshtein: 0.35
+        zscore: 0.35
+      thresholds:
+        hybrid: 0.55
+        zscore: 4.5
