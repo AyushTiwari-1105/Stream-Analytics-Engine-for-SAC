@@ -4,28 +4,26 @@ import json
 import math
 import os
 import random
+import statistics
 import time
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 @dataclass
 class TelemetryRow:
     timestamp: str
-    battery_v: float
-    obc_temp: float
-    solar_i: float
+    values: Dict[str, float]
     real_esa_anomaly: int  # 0 = nominal, 1 = labelled ESA anomaly
 
 
-def load_esa_ops_sat_csv(csv_path: str) -> List[TelemetryRow]:
+def load_esa_ops_sat_csv(csv_path: str) -> Tuple[List[str], List[TelemetryRow]]:
     """
-    Loads an ESA OPS-SAT CSV file chronologically without shuffling.
-    Supports either explicit keys (battery_v, obc_temp, solar_i) or maps
-    the first three numeric telemetry columns automatically.
+    Loads an ESA OPS-SAT CSV file chronologically while preserving its exact
+    telemetry column names (e.g., skew, kurtosis, n_peaks).
     """
     rows: List[TelemetryRow] = []
     with open(csv_path, mode="r", encoding="utf-8-sig") as f:
@@ -33,7 +31,6 @@ def load_esa_ops_sat_csv(csv_path: str) -> List[TelemetryRow]:
         if not reader.fieldnames:
             raise ValueError(f"CSV file {csv_path} has no headers.")
 
-        # Detect label column if present
         label_col = next(
             (c for c in reader.fieldnames if c.lower() in {"anomaly", "label", "is_anomaly"}),
             None,
@@ -43,43 +40,30 @@ def load_esa_ops_sat_csv(csv_path: str) -> List[TelemetryRow]:
             None,
         )
 
-        # Map target schema fields or pick first 3 numeric telemetry channels
-        target_cols = ["battery_v", "obc_temp", "solar_i"]
-        has_explicit_cols = all(c in reader.fieldnames for c in target_cols)
-
-        numeric_candidates = [
-            c for c in reader.fieldnames
-            if c not in {label_col, time_col, "segment", "channel", "id"}
-        ]
+        ignored = {label_col, time_col, "segment", "channel", "id", "train"}
+        feature_cols = [c for c in reader.fieldnames if c not in ignored]
+        if len(feature_cols) < 1:
+            raise ValueError(f"CSV must contain at least 1 numeric telemetry column. Found: {reader.fieldnames}")
 
         for idx, raw_row in enumerate(reader):
             try:
-                if has_explicit_cols:
-                    b_v = float(raw_row["battery_v"])
-                    temp = float(raw_row["obc_temp"])
-                    s_i = float(raw_row["solar_i"])
-                else:
-                    if len(numeric_candidates) < 3:
-                        raise ValueError("CSV must contain at least 3 numeric telemetry columns.")
-                    b_v = float(raw_row[numeric_candidates[0]])
-                    temp = float(raw_row[numeric_candidates[1]])
-                    s_i = float(raw_row[numeric_candidates[2]])
-
+                vals = {col: float(raw_row[col]) for col in feature_cols}
                 label = int(float(raw_row[label_col])) if label_col and raw_row.get(label_col) else 0
                 ts = raw_row[time_col] if time_col and raw_row.get(time_col) else str(idx)
-                rows.append(TelemetryRow(ts, b_v, temp, s_i, 1 if label > 0 else 0))
+                rows.append(TelemetryRow(ts, vals, 1 if label > 0 else 0))
             except (ValueError, TypeError):
                 continue
 
-    return rows
+    return feature_cols, rows
 
 
-def generate_synthetic_orbital_stream(num_samples: int = 2000, seed: int = 42) -> List[TelemetryRow]:
+def generate_synthetic_orbital_stream(num_samples: int = 2000, seed: int = 42) -> Tuple[List[str], List[TelemetryRow]]:
     """
     Fallback LEO spacecraft housekeeping generator (90-minute sunlit/eclipse cycle)
     used when no local ESA OPS-SAT CSV path is supplied.
     """
     rng = random.Random(seed)
+    feature_cols = ["battery_v", "obc_temp", "solar_i"]
     rows: List[TelemetryRow] = []
     for step in range(num_samples):
         orbital_phase = (2.0 * math.pi * step) / 90.0
@@ -87,22 +71,47 @@ def generate_synthetic_orbital_stream(num_samples: int = 2000, seed: int = 42) -
         battery_v = 8.15 + 0.18 * math.sin(orbital_phase) + rng.gauss(0.0, 0.025)
         obc_temp = 23.0 + 3.5 * math.sin(orbital_phase - 0.4) + rng.gauss(0.0, 0.18)
         solar_i = (0.48 + 0.06 * math.cos(orbital_phase) + rng.gauss(0.0, 0.01)) if sunlit else max(0.0, rng.gauss(0.01, 0.003))
-        rows.append(TelemetryRow(f"T+{step}s", round(battery_v, 4), round(obc_temp, 4), round(solar_i, 4), 0))
-    return rows
+        rows.append(
+            TelemetryRow(
+                f"T+{step}s",
+                {
+                    "battery_v": round(battery_v, 4),
+                    "obc_temp": round(obc_temp, 4),
+                    "solar_i": round(solar_i, 4),
+                },
+                0,
+            )
+        )
+    return feature_cols, rows
 
 
 class SyntheticFaultInjector:
     """
-    Applies controlled simulated telemetry faults (Experiments 2-6).
-    All synthetic faults are explicitly tagged in the audit log and must
-    never be reported as confirmed physical radiation events.
+    Applies controlled simulated telemetry faults dynamically across any schema keys.
+    All synthetic faults are explicitly tagged in the audit log.
     """
 
-    def __init__(self, mode: str, injection_rate: float, seed: int = 42):
+    def __init__(
+        self,
+        mode: str,
+        injection_rate: float,
+        feature_cols: List[str],
+        channel_stds: Dict[str, float],
+        seed: int = 42,
+    ):
         self.mode = mode
         self.injection_rate = injection_rate
+        self.feature_cols = feature_cols
+        self.channel_stds = channel_stds
+        # Keys with len >= 7 retain >= 0.85 Levenshtein similarity after a 1-char bit-flip
+        self.repairable_keys = [k for k in feature_cols if len(k) >= 7] or feature_cols
         self.rng = random.Random(seed)
         self.burst_remaining = 0
+
+    def _flip_one_char(self, key: str) -> str:
+        idx = self.rng.randint(1, max(1, len(key) - 2))
+        replacement = "x" if key[idx] != "x" else "z"
+        return key[:idx] + replacement + key[idx + 1:]
 
     def apply(self, row: TelemetryRow) -> Tuple[str, str, int]:
         """
@@ -110,21 +119,20 @@ class SyntheticFaultInjector:
         Note: KEY_BIT_FLIP is a recoverable structural mutation (expected to be
         auto-repaired by Stage 2 Levenshtein and routed to validated-telemetry).
         """
-        base_dict = {
-            "battery_v": row.battery_v,
-            "obc_temp": row.obc_temp,
-            "solar_i": row.solar_i,
-        }
+        base_dict = dict(row.values)
 
         if self.mode == "NONE":
             return json.dumps(base_dict), "NONE", 0
 
-        # Handle active multi-frame burst drift (Experiment 3)
+        # Handle active multi-frame burst drift
         if self.burst_remaining > 0:
             step_offset = 7 - self.burst_remaining
             self.burst_remaining -= 1
-            base_dict["battery_v"] = round(row.battery_v - (0.65 * step_offset), 4)
-            base_dict["obc_temp"] = round(row.obc_temp + (4.2 * step_offset), 4)
+            ch0 = self.feature_cols[0]
+            base_dict[ch0] = round(base_dict[ch0] - (1.4 * self.channel_stds[ch0] * step_offset), 6)
+            if len(self.feature_cols) > 1:
+                ch1 = self.feature_cols[1]
+                base_dict[ch1] = round(base_dict[ch1] + (1.4 * self.channel_stds[ch1] * step_offset), 6)
             return json.dumps(base_dict), "SIM_BURST_DRIFT", 1
 
         if self.rng.random() >= self.injection_rate:
@@ -140,28 +148,32 @@ class SyntheticFaultInjector:
             ])
 
         if chosen_fault == "KEY_BIT_FLIP":
-            # Single-character bit-flip in JSON key -> tests Stage 2 Levenshtein auto-repair
-            corrupted = json.dumps(base_dict).replace('"battery_v"', '"batterx_v"', 1)
+            target_key = self.rng.choice(self.repairable_keys)
+            mutated_key = self._flip_one_char(target_key)
+            corrupted = json.dumps(base_dict).replace(f'"{target_key}"', f'"{mutated_key}"', 1)
             return corrupted, "SIM_KEY_BIT_FLIP", 0
 
         if chosen_fault == "SYNTAX_CORRUPTION":
-            # High-entropy / broken JSON delimiter -> tests Stage 1 Shannon Entropy
             raw = json.dumps(base_dict)
             noise = "".join(self.rng.choice("!@#$%^&*~`|\\?<>") for _ in range(14))
-            corrupted = raw[:12] + noise + raw[15:]
+            cut = min(12, max(2, len(raw) // 3))
+            corrupted = raw[:cut] + noise + raw[cut + 3:]
             return corrupted, "SIM_SYNTAX_CORRUPTION", 1
 
         if chosen_fault == "ISOLATED_SPIKE":
-            # Single-frame +7 sigma numerical spike -> tests Experiment 2 & 5 Z-score
+            target_col = self.rng.choice(self.feature_cols)
             direction = self.rng.choice([-1.0, 1.0])
-            base_dict["battery_v"] = round(row.battery_v + direction * 3.85, 4)
+            spike = max(7.5 * self.channel_stds[target_col], 1.0)
+            base_dict[target_col] = round(base_dict[target_col] + direction * spike, 6)
             return json.dumps(base_dict), "SIM_ISOLATED_SPIKE", 1
 
         if chosen_fault == "BURST_DRIFT":
-            # Start a 6-frame sustained drift -> tests Experiment 3 sequence drift
             self.burst_remaining = 5
-            base_dict["battery_v"] = round(row.battery_v - 0.65, 4)
-            base_dict["obc_temp"] = round(row.obc_temp + 4.2, 4)
+            ch0 = self.feature_cols[0]
+            base_dict[ch0] = round(base_dict[ch0] - (1.4 * self.channel_stds[ch0]), 6)
+            if len(self.feature_cols) > 1:
+                ch1 = self.feature_cols[1]
+                base_dict[ch1] = round(base_dict[ch1] + (1.4 * self.channel_stds[ch1]), 6)
             return json.dumps(base_dict), "SIM_BURST_DRIFT", 1
 
         return json.dumps(base_dict), "NONE", 0
@@ -200,30 +212,36 @@ def post_telemetry_frame(
 def run_replay(args: argparse.Namespace) -> None:
     if args.csv and os.path.exists(args.csv):
         print(f"Loading ESA OPS-SAT dataset from: {args.csv}")
-        dataset = load_esa_ops_sat_csv(args.csv)
+        feature_cols, dataset = load_esa_ops_sat_csv(args.csv)
     else:
         print("No --csv provided; generating 2,000 synthetic orbital housekeeping frames.")
-        dataset = generate_synthetic_orbital_stream(num_samples=2000, seed=args.seed)
+        feature_cols, dataset = generate_synthetic_orbital_stream(num_samples=2000, seed=args.seed)
 
     total = len(dataset)
     if total < 50:
         raise ValueError(f"Dataset too small ({total} rows) for 60/20/20 chronological split.")
 
-    # Strict chronological 60/20/20 partition (prevents temporal leakage)
     train_end = int(0.60 * total)
     val_end = int(0.80 * total)
+
+    channel_stds: Dict[str, float] = {}
+    for col in feature_cols:
+        train_vals = [r.values[col] for r in dataset[:train_end]]
+        std_val = statistics.stdev(train_vals) if len(train_vals) > 1 else 1.0
+        channel_stds[col] = std_val if std_val > 1e-6 else 1.0
 
     injector = SyntheticFaultInjector(
         mode=args.mode,
         injection_rate=args.injection_rate,
+        feature_cols=feature_cols,
+        channel_stds=channel_stds,
         seed=args.seed,
     )
     sleep_interval = (1.0 / args.rate_hz) if args.rate_hz > 0 else 0.0
 
     print(
-        f"Total frames: {total} | Train (0..{train_end - 1}): {train_end} | "
-        f"Val ({train_end}..{val_end - 1}): {val_end - train_end} | "
-        f"Test ({val_end}..{total - 1}): {total - val_end}"
+        f"Schema columns: {feature_cols} | SchemaVersion: {args.schema_version} | "
+        f"Total: {total} | Train: {train_end} | Val: {val_end - train_end} | Test: {total - val_end}"
     )
 
     with open(args.log_csv, mode="w", newline="", encoding="utf-8") as log_file:
@@ -242,12 +260,7 @@ def run_replay(args: argparse.Namespace) -> None:
         for idx, row in enumerate(dataset):
             if idx < train_end:
                 split = "TRAIN"
-                # Keep training split clean so RocksDB Welford & entropy baselines learn normal behavior
-                payload = json.dumps({
-                    "battery_v": row.battery_v,
-                    "obc_temp": row.obc_temp,
-                    "solar_i": row.solar_i,
-                })
+                payload = json.dumps(row.values)
                 fault_type = "NONE"
                 syn_flag = 0
             elif idx < val_end:
@@ -311,7 +324,7 @@ if __name__ == "__main__":
     parser.add_argument("--api-url", type=str, default="http://localhost:8080/api/v1/events")
     parser.add_argument("--api-key", type=str, default="file-server-secret-key-123")
     parser.add_argument("--event-type", type=str, default="OPS_SAT_HKTM")
-    parser.add_argument("--schema-version", type=int, default=1)
+    parser.add_argument("--schema-version", type=int, default=3)at
     parser.add_argument("--log-csv", type=str, default="replay_ground_truth.csv")
     parser.add_argument("--seed", type=int, default=42)
 
